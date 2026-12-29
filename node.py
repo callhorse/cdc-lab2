@@ -238,6 +238,227 @@ def receive_store(handler):
     return handler.reply(200, {"ok": True})
 
 
+
+
+bank_balance = 1000
+bank_snapshot_sequence = 0
+
+bank_peers = {
+    peer.rsplit(":", 1)[0]: peer
+    for peer in PEERS
+}
+
+bank_send_sequence = {
+    node: 0
+    for node in bank_peers
+}
+
+bank_receive_sequence = {
+    node: 1
+    for node in bank_peers
+}
+
+bank_receive_buffer = {
+    node: {}
+    for node in bank_peers
+}
+
+bank_snapshots = {}
+
+
+def enqueue_bank(target, event):
+    bank_send_sequence[target] += 1
+
+    packet = {
+        "_endpoint": "/internal/bank",
+        "from": NODE_ID,
+        "seq": bank_send_sequence[target],
+        "event": event.copy(),
+    }
+
+    outgoing[bank_peers[target]].put(packet)
+
+
+def start_bank_snapshot(snapshot_id, first_sender=None):
+    if snapshot_id in bank_snapshots:
+        return
+
+    open_channels = set(bank_peers)
+
+    if first_sender is not None:
+        open_channels.discard(first_sender)
+
+    bank_snapshots[snapshot_id] = {
+        "balance": bank_balance,
+        "in_flight": {
+            node: []
+            for node in bank_peers
+        },
+        "open_channels": open_channels,
+    }
+
+    for target in bank_peers:
+        enqueue_bank(target, {
+            "type": "marker",
+            "snapshot_id": snapshot_id,
+        })
+
+
+def apply_bank_event(sender, event):
+    global bank_balance
+
+    if event["type"] == "transfer":
+        amount = event["amount"]
+
+        for snapshot in bank_snapshots.values():
+            if sender in snapshot["open_channels"]:
+                snapshot["in_flight"][sender].append(amount)
+
+        bank_balance += amount
+        return
+
+    snapshot_id = event["snapshot_id"]
+
+    if snapshot_id not in bank_snapshots:
+        start_bank_snapshot(snapshot_id, first_sender=sender)
+    else:
+        bank_snapshots[snapshot_id]["open_channels"].discard(sender)
+
+
+def receive_bank(handler):
+    try:
+        data = handler.body()
+    except (ValueError, UnicodeDecodeError):
+        return handler.reply(400, {"error": "invalid JSON"})
+
+    if not isinstance(data, dict):
+        return handler.reply(400, {"error": "invalid bank packet"})
+
+    sender = data.get("from")
+    sequence = data.get("seq")
+    event = data.get("event")
+
+    if (
+        not isinstance(sender, str)
+        or sender not in bank_peers
+        or type(sequence) is not int
+        or sequence < 1
+        or not isinstance(event, dict)
+    ):
+        return handler.reply(400, {"error": "invalid bank packet"})
+
+    kind = event.get("type")
+
+    if kind == "transfer":
+        if type(event.get("amount")) is not int or event["amount"] <= 0:
+            return handler.reply(400, {"error": "invalid amount"})
+    elif kind == "marker":
+        if (
+            not isinstance(event.get("snapshot_id"), str)
+            or not event["snapshot_id"]
+        ):
+            return handler.reply(400, {"error": "invalid snapshot id"})
+    else:
+        return handler.reply(400, {"error": "unknown bank event"})
+
+    with lock:
+        expected = bank_receive_sequence[sender]
+
+        if sequence >= expected:
+            bank_receive_buffer[sender].setdefault(
+                sequence, event.copy()
+            )
+
+            while (
+                bank_receive_sequence[sender]
+                in bank_receive_buffer[sender]
+            ):
+                current = bank_receive_sequence[sender]
+                next_event = bank_receive_buffer[sender].pop(current)
+
+                apply_bank_event(sender, next_event)
+                bank_receive_sequence[sender] += 1
+
+    return handler.reply(200, {"ok": True})
+
+
+def transfer_money(handler):
+    global bank_balance
+
+    try:
+        data = handler.body()
+    except (ValueError, UnicodeDecodeError):
+        return handler.reply(400, {"error": "invalid JSON"})
+
+    if not isinstance(data, dict):
+        return handler.reply(400, {"error": "expected a JSON object"})
+
+    target = data.get("to")
+    amount = data.get("amount")
+
+    if not isinstance(target, str) or target not in bank_peers:
+        return handler.reply(400, {"error": "unknown target"})
+
+    if type(amount) is not int or amount <= 0:
+        return handler.reply(400, {"error": "amount must be positive"})
+
+    with lock:
+        if amount > bank_balance:
+            insufficient = True
+        else:
+            insufficient = False
+            bank_balance -= amount
+
+            enqueue_bank(target, {
+                "type": "transfer",
+                "amount": amount,
+            })
+
+    if insufficient:
+        return handler.reply(400, {"error": "insufficient funds"})
+
+    return handler.reply(200, {"ok": True})
+
+
+def create_bank_snapshot(handler):
+    global bank_snapshot_sequence
+
+    with lock:
+        bank_snapshot_sequence += 1
+        snapshot_id = (
+            f"{NODE_ID}:snapshot:{bank_snapshot_sequence}"
+        )
+
+        start_bank_snapshot(snapshot_id)
+
+    return handler.reply(200, {"id": snapshot_id})
+
+
+def read_bank_snapshot(handler):
+    snapshot_id = handler.path[len("/snapshot/"):]
+
+    with lock:
+        snapshot = bank_snapshots.get(snapshot_id)
+
+        if snapshot is None:
+            result = None
+        else:
+            result = {
+                "done": not snapshot["open_channels"],
+                "balance": snapshot["balance"],
+                "in_flight": {
+                    node: amounts.copy()
+                    for node, amounts
+                    in snapshot["in_flight"].items()
+                },
+            }
+
+    if result is None:
+        return handler.reply(404, {"error": "unknown snapshot"})
+
+    return handler.reply(200, result)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode("utf-8")
@@ -257,6 +478,14 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(raw or b"{}")
 
     def do_GET(self):
+        if self.path == "/balance":
+            with lock:
+                current_balance = bank_balance
+            return self.reply(200, {"balance": current_balance})
+
+        if self.path.startswith("/snapshot/"):
+            return read_bank_snapshot(self)
+
         if self.path.startswith("/kv/"):
             return read_store(self)
 
@@ -272,6 +501,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global lamport, local_sequence
+
+        if self.path == "/transfer":
+            return transfer_money(self)
+
+        if self.path == "/snapshot":
+            return create_bank_snapshot(self)
+
+        if self.path == "/internal/bank":
+            return receive_bank(self)
 
         if self.path == "/internal/kv":
             return receive_store(self)
