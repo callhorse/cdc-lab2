@@ -16,6 +16,7 @@ PEERS = [
 
 lock = threading.Lock()
 lamport = 0
+chat_vc = {NODE_ID: 0}
 local_sequence = 0
 messages = []
 received_ids = set()
@@ -102,6 +103,7 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 lamport += 1
+                chat_vc[NODE_ID] = chat_vc.get(NODE_ID, 0) + 1
                 local_sequence += 1
 
                 message = {
@@ -109,6 +111,7 @@ class Handler(BaseHTTPRequestHandler):
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
+                    "vc": chat_vc.copy(),
                 }
 
                 received_ids.add(message["id"])
@@ -119,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"ok": True})
 
-        required = ("id", "text", "from", "lamport")
+        required = ("id", "text", "from", "lamport", "vc")
         if not all(field in data for field in required):
             return self.reply(400, {"error": "missing message fields"})
 
@@ -132,15 +135,29 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.reply(400, {"error": "invalid message fields"})
 
+        if not isinstance(data["vc"], dict) or any(
+            not isinstance(node, str)
+            or type(counter) is not int
+            or counter < 0
+            for node, counter in data["vc"].items()
+        ):
+            return self.reply(400, {"error": "invalid vector clock"})
+
         with lock:
             if data["id"] not in received_ids:
                 lamport = max(lamport, data["lamport"]) + 1
+
+                for node, counter in data["vc"].items():
+                    chat_vc[node] = max(chat_vc.get(node, 0), counter)
+
+                chat_vc[NODE_ID] = chat_vc.get(NODE_ID, 0) + 1
                 received_ids.add(data["id"])
                 messages.append({
                     "id": data["id"],
                     "text": data["text"],
                     "from": data["from"],
                     "lamport": data["lamport"],
+                    "vc": data["vc"].copy(),
                 })
 
         return self.reply(200, {"ok": True})
