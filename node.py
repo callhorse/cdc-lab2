@@ -20,6 +20,8 @@ chat_vc = {NODE_ID: 0}
 local_sequence = 0
 messages = []
 received_ids = set()
+delivered_counts = {}
+pending_messages = {}
 
 outgoing = {peer: queue.Queue() for peer in PEERS}
 
@@ -52,6 +54,50 @@ def delivery_worker(peer, pending):
                 break
 
         pending.task_done()
+
+
+def show_received_message(message):
+    global lamport
+
+    lamport = max(lamport, message["lamport"]) + 1
+
+    for node, counter in message["vc"].items():
+        chat_vc[node] = max(chat_vc.get(node, 0), counter)
+
+    chat_vc[NODE_ID] = chat_vc.get(NODE_ID, 0) + 1
+
+    messages.append({
+        "id": message["id"],
+        "text": message["text"],
+        "from": message["from"],
+        "lamport": message["lamport"],
+        "vc": message["vc"].copy(),
+        "seen": message["seen"].copy(),
+    })
+
+    sender = message["from"]
+    delivered_counts[sender] = delivered_counts.get(sender, 0) + 1
+
+
+def drain_pending():
+    while True:
+        ready_id = None
+
+        for message_id, message in pending_messages.items():
+            ready = all(
+                delivered_counts.get(node, 0) >= count
+                for node, count in message["seen"].items()
+            )
+
+            if ready:
+                ready_id = message_id
+                break
+
+        if ready_id is None:
+            return
+
+        message = pending_messages.pop(ready_id)
+        show_received_message(message)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -112,17 +158,23 @@ class Handler(BaseHTTPRequestHandler):
                     "from": NODE_ID,
                     "lamport": lamport,
                     "vc": chat_vc.copy(),
+                    "seen": delivered_counts.copy(),
                 }
 
                 received_ids.add(message["id"])
                 messages.append(message)
+                delivered_counts[NODE_ID] = (
+                    delivered_counts.get(NODE_ID, 0) + 1
+                )
 
                 for pending in outgoing.values():
                     pending.put(message.copy())
 
+                drain_pending()
+
             return self.reply(200, {"ok": True})
 
-        required = ("id", "text", "from", "lamport", "vc")
+        required = ("id", "text", "from", "lamport", "vc", "seen")
         if not all(field in data for field in required):
             return self.reply(400, {"error": "missing message fields"})
 
@@ -143,22 +195,26 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.reply(400, {"error": "invalid vector clock"})
 
+        if not isinstance(data["seen"], dict) or any(
+            not isinstance(node, str)
+            or type(counter) is not int
+            or counter < 0
+            for node, counter in data["seen"].items()
+        ):
+            return self.reply(400, {"error": "invalid seen counters"})
+
         with lock:
             if data["id"] not in received_ids:
-                lamport = max(lamport, data["lamport"]) + 1
-
-                for node, counter in data["vc"].items():
-                    chat_vc[node] = max(chat_vc.get(node, 0), counter)
-
-                chat_vc[NODE_ID] = chat_vc.get(NODE_ID, 0) + 1
                 received_ids.add(data["id"])
-                messages.append({
+                pending_messages[data["id"]] = {
                     "id": data["id"],
                     "text": data["text"],
                     "from": data["from"],
                     "lamport": data["lamport"],
                     "vc": data["vc"].copy(),
-                })
+                    "seen": data["seen"].copy(),
+                }
+                drain_pending()
 
         return self.reply(200, {"ok": True})
 
