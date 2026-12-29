@@ -38,5 +38,11 @@ while network requests run outside the lock.
 
 ## One bug I had, how I found it, and a link to the commit that fixed it
 
-TODO: Document an actual implementation bug, how it was detected,
-and the real fixing commit. Do not invent a bug or a commit.
+The initial starter server returned HTTP 404 for POST /say,
+so all three Part 1 tests failed. I reproduced this with
+`./test.sh -k part1`. Commit f09f3e8 implemented the missing chat
+handlers, Lamport clock updates, background delivery and deduplication;
+the three tests then passed. This was missing functionality in the
+starter, rather than a regression introduced during development.
+
+Commit: https://github.com/callhorse/cdc-lab2/commit/f09f3e8
