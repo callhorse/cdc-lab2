@@ -37,7 +37,9 @@ def delivery_worker(peer, pending):
 
         while True:
             request = urllib.request.Request(
-                f"http://{peer}/internal/chat",
+                "http://" + peer + message.get(
+                    "_endpoint", "/internal/chat"
+                ),
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -100,6 +102,142 @@ def drain_pending():
         show_received_message(message)
 
 
+
+
+store = {}
+store_counters = {}
+
+
+def valid_store_clock(clock):
+    return isinstance(clock, dict) and all(
+        isinstance(node, str)
+        and type(counter) is int
+        and counter >= 0
+        for node, counter in clock.items()
+    )
+
+
+def clock_leq(left, right):
+    return all(
+        left.get(node, 0) <= right.get(node, 0)
+        for node in set(left) | set(right)
+    )
+
+
+def merge_store_version(key, version):
+    incoming_clock = version["vc"]
+    current = store.get(key, [])
+
+    store_counters[key] = max(
+        store_counters.get(key, 0),
+        incoming_clock.get(NODE_ID, 0),
+    )
+
+    if any(
+        clock_leq(incoming_clock, existing["vc"])
+        for existing in current
+    ):
+        return
+
+    survivors = [
+        existing
+        for existing in current
+        if not clock_leq(existing["vc"], incoming_clock)
+    ]
+
+    survivors.append({
+        "value": version["value"],
+        "vc": incoming_clock.copy(),
+    })
+
+    store[key] = survivors
+
+
+def read_store(handler):
+    key = handler.path[len("/kv/"):]
+
+    with lock:
+        result = [
+            {
+                "value": version["value"],
+                "vc": version["vc"].copy(),
+            }
+            for version in store.get(key, [])
+        ]
+
+    return handler.reply(200, {"versions": result})
+
+
+def write_store(handler):
+    key = handler.path[len("/kv/"):]
+
+    try:
+        data = handler.body()
+    except (ValueError, UnicodeDecodeError):
+        return handler.reply(400, {"error": "invalid JSON"})
+
+    if not isinstance(data, dict) or "value" not in data:
+        return handler.reply(400, {"error": "value is required"})
+
+    context = data.get("context", {})
+
+    if not valid_store_clock(context):
+        return handler.reply(400, {"error": "invalid context"})
+
+    with lock:
+        new_clock = context.copy()
+        next_counter = max(
+            store_counters.get(key, 0),
+            context.get(NODE_ID, 0),
+        ) + 1
+
+        store_counters[key] = next_counter
+        new_clock[NODE_ID] = next_counter
+
+        version = {
+            "value": data["value"],
+            "vc": new_clock,
+        }
+
+        merge_store_version(key, version)
+
+        for pending in outgoing.values():
+            pending.put({
+                "_endpoint": "/internal/kv",
+                "key": key,
+                "version": version,
+            })
+
+    return handler.reply(200, {"ok": True})
+
+
+def receive_store(handler):
+    try:
+        data = handler.body()
+    except (ValueError, UnicodeDecodeError):
+        return handler.reply(400, {"error": "invalid JSON"})
+
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("key"), str)
+        or not isinstance(data.get("version"), dict)
+    ):
+        return handler.reply(400, {"error": "invalid replication packet"})
+
+    version = data["version"]
+
+    if (
+        "value" not in version
+        or not valid_store_clock(version.get("vc"))
+    ):
+        return handler.reply(400, {"error": "invalid version"})
+
+    with lock:
+        merge_store_version(data["key"], version)
+
+    return handler.reply(200, {"ok": True})
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode("utf-8")
@@ -119,6 +257,9 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(raw or b"{}")
 
     def do_GET(self):
+        if self.path.startswith("/kv/"):
+            return read_store(self)
+
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
 
@@ -131,6 +272,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global lamport, local_sequence
+
+        if self.path == "/internal/kv":
+            return receive_store(self)
 
         if self.path not in ("/say", "/internal/chat"):
             return self.reply(404, {"error": "not implemented"})
@@ -219,6 +363,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, {"ok": True})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            return write_store(self)
+
         return self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
